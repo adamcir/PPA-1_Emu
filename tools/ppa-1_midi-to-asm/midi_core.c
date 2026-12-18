@@ -414,7 +414,9 @@ static bool same_state(const SoundState *a, const SoundState *b, bool dynamic) {
         if (a->frequency[i] != b->frequency[i] ||
             a->volume[i] != b->volume[i] ||
             (dynamic && a->waveform[i] != b->waveform[i]) ||
-            a->gate[i] != b->gate[i] ||
+            /* GATE=2 is a one-shot command, not a persistent state.
+             * Never merge a new attack into a preceding frame. */
+            b->gate[i] == 2 || a->gate[i] != b->gate[i] ||
             memcmp(a->adsr[i], b->adsr[i], 4))
             return false;
     return true;
@@ -753,6 +755,7 @@ static bool generate_frames(Midi *m, const PpaMidiTrack *config,
                         (200u + (unsigned)step_ms - 1u) / (unsigned)step_ms;
     int assigned[4] = {-1, -1, -1, -1};
     int previous_keys[4] = {-1, -1, -1, -1};
+    uint64_t previous_orders[4] = {0};
     SoundState prior = {0};
     uint64_t previous = 0;
     bool ok = true;
@@ -762,13 +765,8 @@ static bool generate_frames(Midi *m, const PpaMidiTrack *config,
                 out, instant - previous, prior, optimized)) {
             ok = false; break;
         }
-        int note_on_track[32], note_on_pitch[32], started = 0;
         do {
             MidiEvent *e = &m->events[i++];
-            if (e->kind == EV_NOTE_ON && started < 32) {
-                note_on_track[started] = e->track_index;
-                note_on_pitch[started++] = e->a;
-            }
             int index = e->track_index;
             if (index >= 0 && index < count)
                 update_state(&state[index], e);
@@ -787,12 +785,14 @@ static bool generate_frames(Midi *m, const PpaMidiTrack *config,
                 prior.gate[voice]=0;
                 previous_keys[voice]=-1;
             } else {
-                bool retrigger=key!=previous_keys[voice];
-                for(int n=0;n<started;n++)
-                    if (note_on_track[n]==key/128 && note_on_pitch[n]==key%128)
-                        retrigger=true;
-                prior.gate[voice]=retrigger?2:1;
-                previous_keys[voice]=key;
+                /* A new NOTE ON has a new event order even when pitch,
+                 * voice, velocity and envelope parameters are unchanged. */
+                uint64_t order = state[key / 128].note[key % 128].order;
+                bool retrigger = key != previous_keys[voice] ||
+                                 order != previous_orders[voice];
+                prior.gate[voice] = retrigger ? 2 : 1;
+                previous_keys[voice] = key;
+                previous_orders[voice] = order;
             }
         }
         previous = instant;
@@ -949,7 +949,8 @@ static bool write_data(FILE *f, const FrameList *v, bool optimized,
         bytes[1] = (uint8_t)frame->duration;
         unsigned width = 3;
         for (int ch = 0; ch < 4; ++ch) {
-            bool changed = i == 0 ||
+            /* Even identical parameters must be written for a new attack. */
+            bool changed = i == 0 || frame->state.gate[ch] == 2 ||
                 previous.frequency[ch] != frame->state.frequency[ch] ||
                 previous.volume[ch] != frame->state.volume[ch] ||
                 (optimized && previous.waveform[ch] != frame->state.waveform[ch]) ||

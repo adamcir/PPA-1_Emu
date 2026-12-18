@@ -326,7 +326,89 @@ static void one_track_polyphony(void) {
     unlink(out); unlink(midi);
 }
 
+/* Three equal, contiguous pitches must produce three independent GATE=2
+ * writes (not just one long frame), including in the compressed stream.
+ * A controller event inside the third note must not restart its envelope. */
+static void repeated_notes(void) {
+    char midi[] = "/tmp/ppa-midi-repeated-XXXXXX";
+    int fd = mkstemp(midi); assert(fd >= 0);
+    FILE *f = fdopen(fd, "wb"); assert(f);
+    start_song(f, 1);
+    const unsigned char events[] = {
+        0, 0x90, 60, 100,
+        0x83, 0x60, 0x80, 60, 0, 0, 0x90, 60, 100,
+        0x83, 0x60, 0x80, 60, 0, 0, 0x90, 60, 100,
+        0x81, 0x70, 0xB0, 7, 127,
+        0x81, 0x70, 0x80, 60, 0,
+        0, 0xFF, 0x2F, 0
+    };
+    fwrite("MTrk", 1, 4, f); u32be(f, sizeof(events));
+    assert(fwrite(events, 1, sizeof(events), f) == sizeof(events));
+    assert(fclose(f) == 0);
+
+    PpaMidiTrack tracks[8]; int count = 0;
+    char error[256] = "";
+    assert(ppa_midi_open(midi, tracks, 8, &count, error, sizeof(error)));
+    assert(count == 1 && tracks[0].notes == 3);
+    tracks[0].sustain = 0; /* percussive sound: missing retriggers go silent */
+    for (int optimize = 0; optimize <= 1; ++optimize) {
+        char out[] = "/tmp/ppa-midi-repeated-asm-XXXXXX";
+        fd = mkstemp(out); assert(fd >= 0); close(fd);
+        int frames = 0, banks = 0;
+        assert(ppa_midi_export(midi, tracks, count, optimize, out, 100000,
+                               10, &frames, &banks, error, sizeof(error)));
+        assert(banks == 1);
+        char *asmcode = read_all(out);
+        char *data = strstr(asmcode, ".bank 0001");
+        assert(data);
+        unsigned char bytes[256];
+        size_t used = 0;
+        for (char *line = strstr(data, ".byte "); line;
+             line = strstr(line + 6, ".byte ")) {
+            char *end = strchr(line, '\n');
+            assert(end);
+            for (char *p = line; p < end && *p != ';'; ++p) {
+                if (*p != '$') continue;
+                unsigned value;
+                assert(sscanf(p + 1, "%2x", &value) == 1);
+                assert(used < sizeof(bytes));
+                bytes[used++] = (unsigned char)value;
+            }
+        }
+        unsigned duration = 0, triggers = 0, releases = 0;
+        size_t pos = 0;
+        while (pos + 2 <= used) {
+            unsigned ticks = ((unsigned)bytes[pos] << 8) | bytes[pos + 1];
+            pos += 2;
+            if (!ticks) break;
+            assert(pos < used);
+            unsigned mask = bytes[pos++];
+            unsigned width = optimize ? 9 : 8;
+            for (int voice = 0; voice < 4; ++voice) {
+                if (!(mask & (1u << voice))) continue;
+                assert(pos + width <= used);
+                unsigned gate = bytes[pos + width - 1];
+                if (gate == 2) {
+                    assert(voice == 0);
+                    assert(triggers < 3 && duration == triggers * 50);
+                    ++triggers;
+                } else if (voice == 0 && gate == 0) {
+                    assert(duration == 150);
+                    ++releases;
+                }
+                pos += width;
+            }
+            duration += ticks;
+        }
+        assert(triggers == 3 && releases == 1 && duration == 170);
+        free(asmcode);
+        unlink(out);
+    }
+    unlink(midi);
+}
+
 int main(void) {
+    repeated_notes();
     two_tracks();
     one_track_polyphony();
     long_song();

@@ -31,6 +31,10 @@ for duration (big endian), one byte of voice-enable change mask (bits
 contains frequency (low/high), volume, an optional waveform byte
 (optimized mode), plus A/D/S/R/GATE registers. Records range from 3
 bytes (no voice change) to 39 bytes (all four optimized voices).
+GATE=2 is a one-shot command, so repeated notes with identical pitch
+and velocity always emit a new attack instead of being coalesced.
+Sustained notes do not retrigger merely because another MIDI event occurs.
+Re-export existing affected songs to restore repeated note attacks.
 Frames never cross ROM banks; re-export older songs to use the format.
 
 **Real PPA-1 timing:** The generated ASM programs TIMER/1 (F000:FF20..FF27)
